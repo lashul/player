@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <title>Simple Media Player</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-hover: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --danger: #ef4444;
+      --border: #334155;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      padding: 12px;
+      gap: 12px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    h1 {
+      font-size: 1.15rem;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+
+    .btn {
+      border: none;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background-color 0.15s, transform 0.1s;
+    }
+
+    .btn:active {
+      transform: scale(0.97);
+    }
+
+    .btn-primary {
+      background-color: var(--accent);
+      color: #082f49;
+    }
+
+    .btn-primary:active {
+      background-color: var(--accent-dark);
+      color: #ffffff;
+    }
+
+    .btn-secondary {
+      background-color: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-secondary:active {
+      background-color: var(--surface-hover);
+    }
+
+    .btn-danger {
+      background-color: transparent;
+      color: var(--danger);
+      padding: 6px 10px;
+      font-size: 0.85rem;
+    }
+
+    .player-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .media-wrapper {
+      background-color: #020617;
+      border-radius: 10px;
+      overflow: hidden;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    video {
+      width: 100%;
+      max-height: 45vh;
+      display: none;
+      background-color: #000;
+    }
+
+    audio {
+      width: 92%;
+      display: none;
+    }
+
+    .placeholder {
+      color: var(--muted);
+      text-align: center;
+      padding: 20px;
+      font-size: 0.95rem;
+    }
+
+    .now-playing {
+      font-size: 0.95rem;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text);
+    }
+
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1.3fr 1fr;
+      gap: 10px;
+    }
+
+    .controls .btn {
+      padding: 14px 10px;
+      font-size: 1rem;
+    }
+
+    .playlist-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+      gap: 8px;
+    }
+
+    .playlist-title {
+      font-size: 0.9rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .playlist-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    .toggle-label input {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+    }
+
+    .playlist {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+      padding-bottom: 24px;
+    }
+
+    .track {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .track.active {
+      border-color: var(--accent);
+      background-color: #172554;
+    }
+
+    .track-info {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .track-name {
+      font-size: 0.92rem;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .track-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .badge {
+      background-color: #0f172a;
+      color: var(--accent);
+      padding: 2px 6px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 0.7rem;
+      letter-spacing: 0.3px;
+    }
+
+    .remove-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 1.2rem;
+      padding: 4px 8px;
+      cursor: pointer;
+    }
+
+    .remove-btn:active {
+      color: var(--danger);
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>Media Player</h1>
+    <label for="fileInput" class="btn btn-primary">Open Files</label>
+    <input type="file" id="fileInput" multiple style="position:fixed; left:-9999px; opacity:0;" />
+  </header>
+
+  <section class="player-card">
+    <div class="media-wrapper">
+      <div class="placeholder" id="placeholder">Tap "Open Files" to load audio or video from your phone.</div>
+      <video id="videoPlayer" controls playsinline></video>
+      <audio id="audioPlayer" controls></audio>
+    </div>
+
+    <div class="now-playing" id="nowPlaying">No file selected</div>
+
+    <div class="controls">
+      <button class="btn btn-secondary" id="prevBtn" type="button">Prev</button>
+      <button class="btn btn-primary" id="playPauseBtn" type="button">Play</button>
+      <button class="btn btn-secondary" id="nextBtn" type="button">Next</button>
+    </div>
+  </section>
+
+  <div class="playlist-header">
+    <span class="playlist-title" id="playlistCount">Playlist (0)</span>
+    <div class="playlist-actions">
+      <label class="toggle-label">
+        <input type="checkbox" id="autoPlayToggle" checked />
+        Auto-play
+      </label>
+      <button class="btn btn-danger" id="clearBtn" type="button">Clear</button>
+    </div>
+  </div>
+
+  <div class="playlist" id="playlist"></div>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const videoPlayer = document.getElementById('videoPlayer');
+    const audioPlayer = document.getElementById('audioPlayer');
+    const placeholder = document.getElementById('placeholder');
+    const nowPlaying = document.getElementById('nowPlaying');
+    const prevBtn = document.getElementById('prevBtn');
+    const playPauseBtn = document.getElementById('playPauseBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const playlistEl = document.getElementById('playlist');
+    const playlistCount = document.getElementById('playlistCount');
+    const autoPlayToggle = document.getElementById('autoPlayToggle');
+    const clearBtn = document.getElementById('clearBtn');
+
+    const DB_NAME = 'SimpleMediaPlayerDB';
+    const STORE_NAME = 'tracks';
+    const LAST_INDEX_KEY = 'smp_last_index';
+
+    let db = null;
+    let tracks = [];
+    let currentIndex = -1;
+
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const database = e.target.result;
+          if (!database.objectStoreNames.contains(STORE_NAME)) {
+            database.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+          }
+        };
+        req.onsuccess = (e) => resolve(e.target.result);
+        req.onerror = (e) => reject(e.target.error);
+      });
+    }
+
+    function saveTrackToDB(file, isVideo) {
+      return new Promise((resolve) => {
+        if (!db) return resolve(null);
+        try {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.add({
+            name: file.name,
+            size: file.size,
+            type: file.type,
+            isVideo,
+            blob: file
+          });
+          req.onsuccess = (e) => resolve(e.target.result);
+          req.onerror = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }
+
+    function deleteTrackFromDB(id) {
+      if (!db || id == null) return;
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).delete(id);
+      } catch (_) {}
+    }
+
+    function clearTracksFromDB() {
+      if (!db) return;
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).clear();
+      } catch (_) {}
+    }
+
+    function loadAllTracksFromDB() {
+      return new Promise((resolve) => {
+        if (!db) return resolve([]);
+        try {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).getAll();
+          req.onsuccess = (e) => resolve(e.target.result || []);
+          req.onerror = () => resolve([]);
+        } catch (_) {
+          resolve([]);
+        }
+      });
+    }
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function getActivePlayer() {
+      if (currentIndex < 0 || !tracks[currentIndex]) return null;
+      return tracks[currentIndex].isVideo ? videoPlayer : audioPlayer;
+    }
+
+    function stopAllPlayers() {
+      videoPlayer.pause();
+      audioPlayer.pause();
+      videoPlayer.removeAttribute('src');
+      audioPlayer.removeAttribute('src');
+      videoPlayer.style.display = 'none';
+      audioPlayer.style.display = 'none';
+    }
+
+    function updatePlayPauseLabel() {
+      const player = getActivePlayer();
+      if (!player || player.paused) {
+        playPauseBtn.textContent = 'Play';
+      } else {
+        playPauseBtn.textContent = 'Pause';
+      }
+
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = (!player || player.paused) ? 'paused' : 'playing';
+        } catch (_) {}
+      }
+    }
+
+    function updateMediaSession(track) {
+      if (!('mediaSession' in navigator) || !track) return;
+      try {
+        const cleanTitle = track.name.replace(/\.[^/.]+$/, '');
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: cleanTitle,
+          artist: track.isVideo ? 'Video' : 'Audio',
+          album: 'Simple Media Player'
+        });
+        navigator.mediaSession.setActionHandler('play', () => {
+          const player = getActivePlayer();
+          if (player) player.play().catch(() => {});
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          const player = getActivePlayer();
+          if (player) player.pause();
+        });
+        navigator.mediaSession.setActionHandler('previoustrack', () => playPrev());
+        navigator.mediaSession.setActionHandler('nexttrack', () => playNext(false));
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          const player = getActivePlayer();
+          if (!player || details.seekTime == null) return;
+          player.currentTime = details.seekTime;
+          updatePositionState();
+        });
+      } catch (err) {
+        console.warn('MediaSession skipped:', err);
+      }
+    }
+
+    function updatePositionState() {
+      if (!('mediaSession' in navigator) || !('setPositionState' in navigator.mediaSession)) return;
+      const player = getActivePlayer();
+      if (!player || !isFinite(player.duration) || player.duration <= 0) return;
+
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: player.duration,
+          playbackRate: player.playbackRate || 1,
+          position: Math.min(player.currentTime, player.duration)
+        });
+      } catch (_) {}
+    }
+
+    function renderPlaylist() {
+      playlistCount.textContent = `Playlist (${tracks.length})`;
+      playlistEl.innerHTML = '';
+
+      tracks.forEach((track, index) => {
+        const item = document.createElement('div');
+        item.className = 'track' + (index === currentIndex ? ' active' : '');
+
+        const info = document.createElement('div');
+        info.className = 'track-info';
+
+        const name = document.createElement('div');
+        name.className = 'track-name';
+        name.textContent = track.name;
+
+        const meta = document.createElement('div');
+        meta.className = 'track-meta';
+
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = track.isVideo ? 'VIDEO' : 'AUDIO';
+
+        const size = document.createElement('span');
+        size.textContent = formatSize(track.size);
+
+        meta.appendChild(badge);
+        meta.appendChild(size);
+        info.appendChild(name);
+        info.appendChild(meta);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.className = 'remove-btn';
+        removeBtn.type = 'button';
+        removeBtn.setAttribute('aria-label', 'Remove file');
+        removeBtn.textContent = '×';
+        removeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          removeTrack(index);
+        });
+
+        item.appendChild(info);
+        item.appendChild(removeBtn);
+        item.addEventListener('click', () => loadTrack(index, true));
+
+        playlistEl.appendChild(item);
+      });
+    }
+
+    function loadTrack(index, autoPlay = false) {
+      if (index < 0 || index >= tracks.length) return;
+      currentIndex = index;
+      try {
+        localStorage.setItem(LAST_INDEX_KEY, String(currentIndex));
+      } catch (_) {}
+
+      const track = tracks[index];
+
+      stopAllPlayers();
+      placeholder.style.display = 'none';
+      nowPlaying.textContent = track.name;
+
+      const player = track.isVideo ? videoPlayer : audioPlayer;
+      player.src = track.url;
+      player.style.display = 'block';
+      player.load();
+
+      updateMediaSession(track);
+
+      if (autoPlay) {
+        player.play().catch(() => {});
+      }
+
+      renderPlaylist();
+      updatePlayPauseLabel();
+    }
+
+    function removeTrack(index) {
+      const removed = tracks[index];
+      if (!removed) return;
+
+      URL.revokeObjectURL(removed.url);
+      deleteTrackFromDB(removed.id);
+      tracks.splice(index, 1);
+
+      if (tracks.length === 0) {
+        clearAll();
+        return;
+      }
+
+      if (index === currentIndex) {
+        const nextIdx = Math.min(index, tracks.length - 1);
+        loadTrack(nextIdx, false);
+      } else if (index < currentIndex) {
+        currentIndex--;
+        try {
+          localStorage.setItem(LAST_INDEX_KEY, String(currentIndex));
+        } catch (_) {}
+        renderPlaylist();
+      } else {
+        renderPlaylist();
+      }
+    }
+
+    function clearAll() {
+      stopAllPlayers();
+      tracks.forEach((t) => URL.revokeObjectURL(t.url));
+      tracks = [];
+      currentIndex = -1;
+      clearTracksFromDB();
+      try {
+        localStorage.removeItem(LAST_INDEX_KEY);
+      } catch (_) {}
+
+      placeholder.style.display = 'block';
+      nowPlaying.textContent = 'No file selected';
+
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = 'none';
+        } catch (_) {}
+      }
+
+      renderPlaylist();
+      updatePlayPauseLabel();
+    }
+
+    function playNext(fromAutoEnd = false) {
+      if (tracks.length === 0) return;
+      const nextIdx = (currentIndex + 1) % tracks.length;
+      if (fromAutoEnd && nextIdx === 0 && tracks.length === 1) {
+        loadTrack(0, true);
+        return;
+      }
+      loadTrack(nextIdx, true);
+    }
+
+    function playPrev() {
+      if (tracks.length === 0) return;
+      const prevIdx = (currentIndex - 1 + tracks.length) % tracks.length;
+      loadTrack(prevIdx, true);
+    }
+
+    fileInput.addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) {
+        nowPlaying.textContent = 'No files received from picker.';
+        return;
+      }
+
+      nowPlaying.textContent = `Loading ${files.length} file(s)...`;
+      const hadTracks = tracks.length > 0;
+
+      for (const file of files) {
+        const isVideo = (file.type && file.type.startsWith('video/')) ||
+          /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i.test(file.name);
+        const id = await saveTrackToDB(file, isVideo);
+        tracks.push({
+          id,
+          name: file.name,
+          size: file.size,
+          url: URL.createObjectURL(file),
+          isVideo
+        });
+      }
+
+      if (!hadTracks) {
+        loadTrack(0, false);
+      } else {
+        renderPlaylist();
+        nowPlaying.textContent = tracks[currentIndex] ? tracks[currentIndex].name : 'No file selected';
+      }
+    });
+
+    playPauseBtn.addEventListener('click', () => {
+      const player = getActivePlayer();
+      if (!player) {
+        if (tracks.length > 0) loadTrack(0, true);
+        return;
+      }
+      if (player.paused) {
+        player.play().catch(() => {});
+      } else {
+        player.pause();
+      }
+    });
+
+    prevBtn.addEventListener('click', playPrev);
+    nextBtn.addEventListener('click', () => playNext(false));
+    clearBtn.addEventListener('click', clearAll);
+
+    [videoPlayer, audioPlayer].forEach((player) => {
+      player.addEventListener('play', () => {
+        updatePlayPauseLabel();
+        updatePositionState();
+      });
+      player.addEventListener('pause', () => {
+        updatePlayPauseLabel();
+        updatePositionState();
+      });
+      player.addEventListener('loadedmetadata', updatePositionState);
+      player.addEventListener('timeupdate', updatePositionState);
+      player.addEventListener('ended', () => {
+        updatePlayPauseLabel();
+        if (autoPlayToggle.checked) {
+          playNext(true);
+        }
+      });
+    });
+
+    async function init() {
+      try {
+        db = await openDB();
+        const saved = await loadAllTracksFromDB();
+        if (saved.length > 0) {
+          tracks = saved.map((rec) => ({
+            id: rec.id,
+            name: rec.name,
+            size: rec.size,
+            isVideo: rec.isVideo,
+            url: URL.createObjectURL(rec.blob)
+          }));
+          let lastIdx = 0;
+          try {
+            const parsed = parseInt(localStorage.getItem(LAST_INDEX_KEY), 10);
+            if (!isNaN(parsed) && parsed >= 0 && parsed < tracks.length) {
+              lastIdx = parsed;
+            }
+          } catch (_) {}
+          loadTrack(lastIdx, false);
+        }
+      } catch (err) {
+        console.warn('IndexedDB unavailable:', err);
+      }
+    }
+
+    init();
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+  </script>
+</body>
+</html>
