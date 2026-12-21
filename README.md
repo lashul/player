@@ -10,6 +10,8 @@ across reloads.
 - Playlist persisted in IndexedDB — files survive a reload or an app restart
 - Prev / Next with wraparound, and auto-play that rolls on to the next track
   (a single track simply replays from the start)
+- Large touch-friendly seek bar: the thumb grows while held and you can drag
+  anywhere along the track
 - OS media controls via the Media Session API (lock screen, headset buttons,
   notification)
 - Installable and works offline (service worker)
