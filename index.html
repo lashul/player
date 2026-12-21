@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
@@ -17,6 +17,7 @@
       --accent: #38bdf8;
       --accent-dark: #0284c7;
       --danger: #ef4444;
+      --danger-soft: #fca5a5;
       --border: #334155;
     }
 
@@ -32,6 +33,7 @@
       background-color: var(--bg);
       color: var(--text);
       min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       padding: 12px;
@@ -57,6 +59,7 @@
       padding: 10px 14px;
       font-size: 0.95rem;
       font-weight: 600;
+      font-family: inherit;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
@@ -94,6 +97,14 @@
       color: var(--danger);
       padding: 6px 10px;
       font-size: 0.85rem;
+    }
+
+    .btn:focus-visible,
+    .track-info:focus-visible,
+    .remove-btn:focus-visible,
+    .toggle-label input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
 
     .player-card {
@@ -143,6 +154,20 @@
       overflow: hidden;
       text-overflow: ellipsis;
       color: var(--text);
+    }
+
+    .status {
+      font-size: 0.8rem;
+      line-height: 1.35;
+      color: var(--muted);
+    }
+
+    .status:empty {
+      display: none;
+    }
+
+    .status.is-error {
+      color: var(--danger-soft);
     }
 
     .controls {
@@ -208,7 +233,10 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      cursor: pointer;
+    }
+
+    .track:active {
+      background-color: var(--surface-hover);
     }
 
     .track.active {
@@ -222,6 +250,14 @@
       gap: 4px;
       min-width: 0;
       flex: 1;
+      background: none;
+      border: none;
+      padding: 0;
+      margin: 0;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
     }
 
     .track-name {
@@ -255,6 +291,7 @@
       border: none;
       color: var(--muted);
       font-size: 1.2rem;
+      font-family: inherit;
       padding: 4px 8px;
       cursor: pointer;
     }
@@ -268,8 +305,8 @@
 
   <header>
     <h1>Media Player</h1>
-    <label for="fileInput" class="btn btn-primary">Open Files</label>
-    <input type="file" id="fileInput" multiple style="position:fixed; left:-9999px; opacity:0;" />
+    <button class="btn btn-primary" id="openFilesBtn" type="button">Open Files</button>
+    <input type="file" id="fileInput" multiple hidden />
   </header>
 
   <section class="player-card">
@@ -279,7 +316,8 @@
       <audio id="audioPlayer" controls></audio>
     </div>
 
-    <div class="now-playing" id="nowPlaying">No file selected</div>
+    <div class="now-playing" id="nowPlaying" aria-live="polite">No file selected</div>
+    <div class="status" id="status" role="status" aria-live="polite"></div>
 
     <div class="controls">
       <button class="btn btn-secondary" id="prevBtn" type="button">Prev</button>
@@ -302,11 +340,15 @@
   <div class="playlist" id="playlist"></div>
 
   <script>
+    'use strict';
+
     const fileInput = document.getElementById('fileInput');
+    const openFilesBtn = document.getElementById('openFilesBtn');
     const videoPlayer = document.getElementById('videoPlayer');
     const audioPlayer = document.getElementById('audioPlayer');
     const placeholder = document.getElementById('placeholder');
     const nowPlaying = document.getElementById('nowPlaying');
+    const statusEl = document.getElementById('status');
     const prevBtn = document.getElementById('prevBtn');
     const playPauseBtn = document.getElementById('playPauseBtn');
     const nextBtn = document.getElementById('nextBtn');
@@ -319,14 +361,58 @@
     const STORE_NAME = 'tracks';
     const LAST_INDEX_KEY = 'smp_last_index';
 
+    // Give up waiting for a track switch to complete after this long.
+    const SWITCH_GUARD_MS = 4000;
+    // Start the next track slightly before this one reports "ended".
+    const END_THRESHOLD_S = 0.25;
+    // Don't push position state to the OS more often than this.
+    const POSITION_THROTTLE_MS = 900;
+
+    const VIDEO_EXT = /\.(mp4|m4v|webm|mov|ogv|mkv|avi|3gp)$/i;
+
     let db = null;
     let tracks = [];
     let currentIndex = -1;
+    let initPromise = null;
 
     // Keeps Android's audio session active during track switches
     let audioCtx = null;
     let keepAliveOsc = null;
     let isSwitching = false;
+    let switchTimer = null;
+    let statusTimer = null;
+    let lastPositionUpdate = 0;
+
+    /* ------------------------------------------------------------------ *
+     * Status line
+     * ------------------------------------------------------------------ */
+
+    function setStatus(message, isError = false) {
+      if (!statusEl) return;
+      statusEl.textContent = message || '';
+      statusEl.classList.toggle('is-error', !!isError);
+      clearTimeout(statusTimer);
+      if (message) {
+        statusTimer = setTimeout(() => { statusEl.textContent = ''; }, 8000);
+      }
+    }
+
+    function formatSize(bytes) {
+      if (typeof bytes !== 'number' || !isFinite(bytes) || bytes < 0) return '';
+      if (bytes < 1024) return bytes + ' B';
+      const units = ['KB', 'MB', 'GB', 'TB'];
+      let value = bytes / 1024;
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+      }
+      return value.toFixed(1) + ' ' + units[unit];
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Keep-alive
+     * ------------------------------------------------------------------ */
 
     function startKeepAlive() {
       try {
@@ -356,6 +442,39 @@
       } catch (_) {}
     }
 
+    /* ------------------------------------------------------------------ *
+     * Track switching guard
+     *
+     * While a switch is in flight we keep the audio session alive. The
+     * watchdog makes sure the flag can never latch on if the next track
+     * fails to start (which would otherwise hold the session open forever).
+     * ------------------------------------------------------------------ */
+
+    function beginSwitch() {
+      if (isSwitching) return false;
+      isSwitching = true;
+      clearTimeout(switchTimer);
+      switchTimer = setTimeout(() => {
+        isSwitching = false;
+        switchTimer = null;
+        if (videoPlayer.paused && audioPlayer.paused) stopKeepAlive();
+      }, SWITCH_GUARD_MS);
+      return true;
+    }
+
+    function endSwitch() {
+      isSwitching = false;
+      clearTimeout(switchTimer);
+      switchTimer = null;
+      // If nothing ended up playing, there is no reason to hold the
+      // audio session open any longer.
+      if (videoPlayer.paused && audioPlayer.paused) stopKeepAlive();
+    }
+
+    /* ------------------------------------------------------------------ *
+     * IndexedDB
+     * ------------------------------------------------------------------ */
+
     function openDB() {
       return new Promise((resolve, reject) => {
         const req = indexedDB.open(DB_NAME, 1);
@@ -367,27 +486,54 @@
         };
         req.onsuccess = (e) => resolve(e.target.result);
         req.onerror = (e) => reject(e.target.error);
+        req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
       });
     }
 
+    // Ask the browser not to evict our library. Best effort: Chrome grants it
+    // for installed apps, Safari may ignore it entirely.
+    function requestPersistence() {
+      if (!navigator.storage || typeof navigator.storage.persist !== 'function') return;
+      navigator.storage.persisted()
+        .then((already) => {
+          if (already) return null;
+          return navigator.storage.persist();
+        })
+        .then((granted) => {
+          if (granted === false) {
+            setStatus('Storage is not persistent — the browser may clear your saved files.');
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Resolves with { ok: true, id } or { ok: false, error } — never rejects,
+    // so callers can always report a failed save instead of guessing.
     function saveTrackToDB(file, isVideo) {
       return new Promise((resolve) => {
-        if (!db) return resolve(null);
+        if (!db) return resolve({ ok: false, error: 'storage unavailable' });
+        let tx;
         try {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          const req = store.add({
+          tx = db.transaction(STORE_NAME, 'readwrite');
+        } catch (err) {
+          return resolve({ ok: false, error: (err && err.name) || 'transaction failed' });
+        }
+        const store = tx.objectStore(STORE_NAME);
+        let req;
+        try {
+          req = store.add({
             name: file.name,
             size: file.size,
             type: file.type,
             isVideo,
             blob: file
           });
-          req.onsuccess = (e) => resolve(e.target.result);
-          req.onerror = () => resolve(null);
-        } catch (_) {
-          resolve(null);
+        } catch (err) {
+          return resolve({ ok: false, error: (err && err.name) || 'write failed' });
         }
+        req.onsuccess = (e) => resolve({ ok: true, id: e.target.result });
+        req.onerror = () => resolve({ ok: false, error: (req.error && req.error.name) || 'write failed' });
+        tx.onabort = () => resolve({ ok: false, error: (tx.error && tx.error.name) || 'aborted' });
       });
     }
 
@@ -421,11 +567,9 @@
       });
     }
 
-    function formatSize(bytes) {
-      if (bytes < 1024) return bytes + ' B';
-      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-    }
+    /* ------------------------------------------------------------------ *
+     * Players
+     * ------------------------------------------------------------------ */
 
     function getActivePlayer() {
       if (currentIndex < 0 || !tracks[currentIndex]) return null;
@@ -433,12 +577,13 @@
     }
 
     function stopAllPlayers() {
-      videoPlayer.pause();
-      audioPlayer.pause();
-      videoPlayer.removeAttribute('src');
-      audioPlayer.removeAttribute('src');
-      videoPlayer.style.display = 'none';
-      audioPlayer.style.display = 'none';
+      [videoPlayer, audioPlayer].forEach((player) => {
+        try { player.pause(); } catch (_) {}
+        player.removeAttribute('src');
+        // Without load() the element keeps its decoder and buffered data.
+        try { player.load(); } catch (_) {}
+        player.style.display = 'none';
+      });
     }
 
     function updatePlayPauseLabel() {
@@ -456,6 +601,38 @@
       }
     }
 
+    // Registered once; metadata changes per track.
+    function setupMediaSession() {
+      if (!('mediaSession' in navigator)) return;
+      const ms = navigator.mediaSession;
+
+      const set = (action, handler) => {
+        try { ms.setActionHandler(action, handler); } catch (_) {}
+      };
+
+      set('play', () => {
+        const player = getActivePlayer();
+        if (!player) return;
+        startKeepAlive();
+        player.play().catch(() => {});
+      });
+      set('pause', () => {
+        const player = getActivePlayer();
+        if (player) player.pause();
+      });
+      set('stop', () => clearAll());
+      set('previoustrack', () => playPrev());
+      set('nexttrack', () => playNext());
+      set('seekbackward', (details) => seekBy(-((details && details.seekOffset) || 10)));
+      set('seekforward', (details) => seekBy((details && details.seekOffset) || 10));
+      set('seekto', (details) => {
+        const player = getActivePlayer();
+        if (!player || details.seekTime == null) return;
+        player.currentTime = details.seekTime;
+        updatePositionState(true);
+      });
+    }
+
     function updateMediaSession(track) {
       if (!('mediaSession' in navigator) || !track) return;
       try {
@@ -465,40 +642,50 @@
           artist: track.isVideo ? 'Video' : 'Audio',
           album: 'Simple Media Player'
         });
-        navigator.mediaSession.setActionHandler('play', () => {
-          const player = getActivePlayer();
-          if (player) player.play().catch(() => {});
-        });
-        navigator.mediaSession.setActionHandler('pause', () => {
-          const player = getActivePlayer();
-          if (player) player.pause();
-        });
-        navigator.mediaSession.setActionHandler('previoustrack', () => playPrev());
-        navigator.mediaSession.setActionHandler('nexttrack', () => playNext(false));
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-          const player = getActivePlayer();
-          if (!player || details.seekTime == null) return;
-          player.currentTime = details.seekTime;
-          updatePositionState();
-        });
-      } catch (err) {
-        console.warn('MediaSession skipped:', err);
-      }
+      } catch (_) {}
     }
 
-    function updatePositionState() {
-      if (!('mediaSession' in navigator) || !('setPositionState' in navigator.mediaSession)) return;
+    function updatePositionState(force = false) {
+      if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
       const player = getActivePlayer();
       if (!player || !isFinite(player.duration) || player.duration <= 0) return;
+
+      // timeupdate fires ~4x/second; the OS does not need that many updates.
+      const now = Date.now();
+      if (!force && now - lastPositionUpdate < POSITION_THROTTLE_MS) return;
+      lastPositionUpdate = now;
 
       try {
         navigator.mediaSession.setPositionState({
           duration: player.duration,
           playbackRate: player.playbackRate || 1,
-          position: Math.min(player.currentTime, player.duration)
+          position: Math.min(Math.max(0, player.currentTime), player.duration)
         });
       } catch (_) {}
     }
+
+    function seekBy(delta) {
+      const player = getActivePlayer();
+      if (!player || !isFinite(player.duration) || player.duration <= 0) return;
+      player.currentTime = Math.min(Math.max(0, player.currentTime + delta), player.duration);
+      updatePositionState(true);
+    }
+
+    function describeMediaError(player) {
+      const err = player.error;
+      if (!err) return 'Playback failed.';
+      switch (err.code) {
+        case 1: return null; // aborted — usually just a track switch
+        case 2: return 'network error while loading the file.';
+        case 3: return 'the file could not be decoded.';
+        case 4: return 'this format is not supported by your browser.';
+        default: return 'playback failed.';
+      }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Playlist
+     * ------------------------------------------------------------------ */
 
     function renderPlaylist() {
       playlistCount.textContent = `Playlist (${tracks.length})`;
@@ -508,14 +695,19 @@
         const item = document.createElement('div');
         item.className = 'track' + (index === currentIndex ? ' active' : '');
 
-        const info = document.createElement('div');
+        // A real button, so the playlist is reachable by keyboard and
+        // screen readers instead of being a click-only div.
+        const info = document.createElement('button');
+        info.type = 'button';
         info.className = 'track-info';
+        if (index === currentIndex) info.setAttribute('aria-current', 'true');
+        info.addEventListener('click', () => loadTrack(index, true));
 
-        const name = document.createElement('div');
+        const name = document.createElement('span');
         name.className = 'track-name';
         name.textContent = track.name;
 
-        const meta = document.createElement('div');
+        const meta = document.createElement('span');
         meta.className = 'track-meta';
 
         const badge = document.createElement('span');
@@ -533,17 +725,12 @@
         const removeBtn = document.createElement('button');
         removeBtn.className = 'remove-btn';
         removeBtn.type = 'button';
-        removeBtn.setAttribute('aria-label', 'Remove file');
+        removeBtn.setAttribute('aria-label', `Remove ${track.name}`);
         removeBtn.textContent = '×';
-        removeBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          removeTrack(index);
-        });
+        removeBtn.addEventListener('click', () => removeTrack(index));
 
         item.appendChild(info);
         item.appendChild(removeBtn);
-        item.addEventListener('click', () => loadTrack(index, true));
-
         playlistEl.appendChild(item);
       });
     }
@@ -559,24 +746,32 @@
       const player = track.isVideo ? videoPlayer : audioPlayer;
       const otherPlayer = track.isVideo ? audioPlayer : videoPlayer;
 
-      if (!otherPlayer.paused) otherPlayer.pause();
+      // Release the inactive element so its decoder and buffer are freed.
+      try { otherPlayer.pause(); } catch (_) {}
+      if (otherPlayer.getAttribute('src')) {
+        otherPlayer.removeAttribute('src');
+        try { otherPlayer.load(); } catch (_) {}
+      }
       otherPlayer.style.display = 'none';
 
       placeholder.style.display = 'none';
       nowPlaying.textContent = track.name;
       player.style.display = 'block';
-
       player.src = track.url;
       updateMediaSession(track);
 
       if (autoPlay) {
         startKeepAlive();
         player.play().catch((err) => {
+          endSwitch();
+          // A format/decode failure is reported by the 'error' listener;
+          // don't overwrite it with an "autoplay blocked" message.
+          if (player.error || (err && err.name === 'NotSupportedError')) return;
           console.warn('Autoplay blocked:', err);
-          isSwitching = false;
+          setStatus('Playback was blocked — press Play to start.', true);
         });
       } else {
-        isSwitching = false;
+        endSwitch();
       }
 
       renderPlaylist();
@@ -588,7 +783,16 @@
       if (!removed) return;
 
       URL.revokeObjectURL(removed.url);
-      deleteTrackFromDB(removed.id);
+
+      // If the IndexedDB write is still in flight, wait for it before
+      // deleting — otherwise we would delete nothing and leave an orphan
+      // that reappears after a reload.
+      Promise.resolve(removed.savePromise)
+        .then(() => {
+          if (removed.id != null) deleteTrackFromDB(removed.id);
+        })
+        .catch(() => {});
+
       tracks.splice(index, 1);
 
       if (tracks.length === 0) {
@@ -611,24 +815,36 @@
     }
 
     function clearAll() {
-      isSwitching = false;
+      // Wait for any in-flight writes, otherwise a save could land after
+      // the store was cleared and leave an orphan behind.
+      const pending = tracks.map((t) => Promise.resolve(t.savePromise).catch(() => {}));
+
+      endSwitch();
       stopKeepAlive();
       stopAllPlayers();
       tracks.forEach((t) => URL.revokeObjectURL(t.url));
       tracks = [];
       currentIndex = -1;
-      clearTracksFromDB();
+
+      Promise.all(pending)
+        .then(() => clearTracksFromDB())
+        .catch(() => {});
+
       try {
         localStorage.removeItem(LAST_INDEX_KEY);
       } catch (_) {}
 
       placeholder.style.display = 'block';
       nowPlaying.textContent = 'No file selected';
+      setStatus('');
 
       if ('mediaSession' in navigator) {
         try {
           navigator.mediaSession.metadata = null;
           navigator.mediaSession.playbackState = 'none';
+          if (typeof navigator.mediaSession.setPositionState === 'function') {
+            navigator.mediaSession.setPositionState();
+          }
         } catch (_) {}
       }
 
@@ -636,62 +852,69 @@
       updatePlayPauseLabel();
     }
 
-    function playNext(fromAutoEnd = false) {
+    // Wraps around at the end, so the playlist replays from the start.
+    function playNext() {
       if (tracks.length === 0) return;
-      const nextIdx = (currentIndex + 1) % tracks.length;
-      if (fromAutoEnd && nextIdx === 0 && tracks.length === 1) {
-        loadTrack(0, true);
-        return;
-      }
-      loadTrack(nextIdx, true);
+      loadTrack((currentIndex + 1) % tracks.length, true);
     }
 
     function playPrev() {
       if (tracks.length === 0) return;
-      const prevIdx = (currentIndex - 1 + tracks.length) % tracks.length;
-      loadTrack(prevIdx, true);
+      loadTrack((currentIndex - 1 + tracks.length) % tracks.length, true);
     }
 
-    fileInput.addEventListener('change', (e) => {
+    /* ------------------------------------------------------------------ *
+     * Events
+     * ------------------------------------------------------------------ */
+
+    openFilesBtn.addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', async (e) => {
       try {
         const files = Array.from(e.target.files || []);
-        if (files.length === 0) {
-          nowPlaying.textContent = 'No files received from picker.';
-          return;
-        }
+        // Reset straight away so picking the same file again still fires.
+        fileInput.value = '';
+        if (files.length === 0) return;
+
+        // Don't race init(): it replaces `tracks` when it restores the library.
+        if (initPromise) await initPromise;
 
         const hadTracks = tracks.length > 0;
 
         files.forEach((file) => {
-          const isVideo = (file.type && file.type.startsWith('video/')) ||
-            /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i.test(file.name);
+          const isVideo = (file.type && file.type.startsWith('video/')) || VIDEO_EXT.test(file.name);
 
           const track = {
             id: null,
             name: file.name,
             size: file.size,
             url: URL.createObjectURL(file),
-            isVideo
+            isVideo,
+            savePromise: null
           };
-          tracks.push(track);
 
-          // Save to IndexedDB in the background so it never blocks the UI
-          saveTrackToDB(file, isVideo).then((id) => {
-            if (id != null) track.id = id;
+          // Persist in the background so a large file never blocks the UI.
+          track.savePromise = saveTrackToDB(file, isVideo).then((result) => {
+            if (result.ok) {
+              track.id = result.id;
+              return;
+            }
+            setStatus(`Could not save "${file.name}" (${result.error}). It will be lost on reload.`, true);
           });
-        });
 
-        // Reset input after a short delay so re-selecting the same file works
-        setTimeout(() => { fileInput.value = ''; }, 250);
+          tracks.push(track);
+        });
 
         if (!hadTracks) {
           loadTrack(0, false);
         } else {
           renderPlaylist();
-          nowPlaying.textContent = tracks[currentIndex] ? tracks[currentIndex].name : 'No file selected';
+          if (currentIndex >= 0 && tracks[currentIndex]) {
+            nowPlaying.textContent = tracks[currentIndex].name;
+          }
         }
       } catch (err) {
-        nowPlaying.textContent = 'Error loading file: ' + (err.message || err);
+        setStatus('Could not open files: ' + ((err && err.message) || err), true);
       }
     });
 
@@ -710,82 +933,117 @@
     });
 
     prevBtn.addEventListener('click', playPrev);
-    nextBtn.addEventListener('click', () => playNext(false));
-    clearBtn.addEventListener('click', clearAll);
+    nextBtn.addEventListener('click', playNext);
+
+    clearBtn.addEventListener('click', () => {
+      if (tracks.length === 0) return;
+      const label = tracks.length === 1 ? '1 track' : `${tracks.length} tracks`;
+      if (!window.confirm(`Remove all ${label} from this device? This cannot be undone.`)) return;
+      clearAll();
+    });
 
     [videoPlayer, audioPlayer].forEach((player) => {
       player.addEventListener('play', () => {
-        isSwitching = false;
+        endSwitch();
         startKeepAlive();
         updatePlayPauseLabel();
-        updatePositionState();
+        updatePositionState(true);
       });
 
       player.addEventListener('pause', () => {
         updatePlayPauseLabel();
-        updatePositionState();
+        updatePositionState(true);
         // Don't suspend keep-alive if we are mid-switch between tracks
         if (!isSwitching) {
           stopKeepAlive();
         }
       });
 
-      player.addEventListener('loadedmetadata', updatePositionState);
+      player.addEventListener('loadedmetadata', () => updatePositionState(true));
+      player.addEventListener('seeked', () => updatePositionState(true));
 
       player.addEventListener('timeupdate', () => {
         updatePositionState();
-        if (
-          autoPlayToggle.checked &&
-          tracks.length > 1 &&
-          !isSwitching &&
-          isFinite(player.duration) &&
-          player.duration > 1 &&
-          player.duration - player.currentTime <= 0.35
-        ) {
-          isSwitching = true;
-          playNext(true);
-        }
+
+        if (!autoPlayToggle.checked || isSwitching || player.paused) return;
+        if (!isFinite(player.duration) || player.duration <= 1) return;
+        // Only switch early while the track is actually playing, so pausing
+        // near the end doesn't skip the rest of the file.
+        if (player.duration - player.currentTime > END_THRESHOLD_S) return;
+
+        if (beginSwitch()) playNext();
       });
 
       player.addEventListener('ended', () => {
         updatePlayPauseLabel();
-        if (autoPlayToggle.checked && !isSwitching) {
-          isSwitching = true;
-          playNext(true);
-        }
+        if (!autoPlayToggle.checked || isSwitching) return;
+        if (beginSwitch()) playNext();
+      });
+
+      player.addEventListener('error', () => {
+        const src = player.getAttribute('src');
+        if (!src) return;
+        // Ignore errors from a source we have already navigated away from.
+        const track = tracks[currentIndex];
+        if (!track || player !== (track.isVideo ? videoPlayer : audioPlayer)) return;
+        if (src !== track.url) return;
+        const message = describeMediaError(player);
+        if (!message) return;
+        endSwitch();
+        setStatus(`Can't play "${track.name}" — ${message}`, true);
       });
     });
+
+    /* ------------------------------------------------------------------ *
+     * Boot
+     * ------------------------------------------------------------------ */
 
     async function init() {
       try {
         db = await openDB();
-        const saved = await loadAllTracksFromDB();
-        if (saved.length > 0) {
-          tracks = saved.map((rec) => ({
-            id: rec.id,
-            name: rec.name,
-            size: rec.size,
-            isVideo: rec.isVideo,
-            url: URL.createObjectURL(rec.blob)
-          }));
-          let lastIdx = 0;
-          try {
-            const parsed = parseInt(localStorage.getItem(LAST_INDEX_KEY), 10);
-            if (!isNaN(parsed) && parsed >= 0 && parsed < tracks.length) {
-              lastIdx = parsed;
-            }
-          } catch (_) {}
-          loadTrack(lastIdx, false);
-        }
       } catch (err) {
         console.warn('IndexedDB unavailable:', err);
+        setStatus('Storage is unavailable — files will play but will not be saved.', true);
+        return;
       }
+
+      requestPersistence();
+
+      let saved = [];
+      try {
+        saved = await loadAllTracksFromDB();
+      } catch (_) {
+        saved = [];
+      }
+      if (saved.length === 0) return;
+
+      tracks = saved.map((rec) => ({
+        id: rec.id,
+        name: rec.name,
+        size: rec.size,
+        isVideo: rec.isVideo,
+        url: URL.createObjectURL(rec.blob),
+        savePromise: null
+      }));
+
+      let lastIdx = 0;
+      try {
+        const parsed = parseInt(localStorage.getItem(LAST_INDEX_KEY), 10);
+        if (!isNaN(parsed) && parsed >= 0 && parsed < tracks.length) {
+          lastIdx = parsed;
+        }
+      } catch (_) {}
+
+      loadTrack(lastIdx, false);
     }
 
-    init();
+    setupMediaSession();
+    initPromise = init();
 
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js');
+      navigator.serviceWorker.register('./sw.js').catch((err) => {
+        console.warn('Service worker registration failed:', err);
+      });
     }
   </script>
 </body>
