@@ -540,7 +540,7 @@
           removeTrack(index);
         });
 
-[O        item.appendChild(info);
+        item.appendChild(info);
         item.appendChild(removeBtn);
         item.addEventListener('click', () => loadTrack(index, true));
 
@@ -652,34 +652,46 @@
       loadTrack(prevIdx, true);
     }
 
-    fileInput.addEventListener('change', async (e) => {
-      const files = Array.from(e.target.files || []);
-      if (files.length === 0) {
-        nowPlaying.textContent = 'No files received from picker.';
-        return;
-      }
+    fileInput.addEventListener('change', (e) => {
+      try {
+        const files = Array.from(e.target.files || []);
+        if (files.length === 0) {
+          nowPlaying.textContent = 'No files received from picker.';
+          return;
+        }
 
-      nowPlaying.textContent = `Loading ${files.length} file(s)...`;
-      const hadTracks = tracks.length > 0;
+        const hadTracks = tracks.length > 0;
 
-      for (const file of files) {
-        const isVideo = (file.type && file.type.startsWith('video/')) ||
-          /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i.test(file.name);
-        const id = await saveTrackToDB(file, isVideo);
-        tracks.push({
-          id,
-          name: file.name,
-          size: file.size,
-          url: URL.createObjectURL(file),
-          isVideo
+        files.forEach((file) => {
+          const isVideo = (file.type && file.type.startsWith('video/')) ||
+            /\.(mp4|mkv|webm|mov|avi|m4v|3gp)$/i.test(file.name);
+
+          const track = {
+            id: null,
+            name: file.name,
+            size: file.size,
+            url: URL.createObjectURL(file),
+            isVideo
+          };
+          tracks.push(track);
+
+          // Save to IndexedDB in the background so it never blocks the UI
+          saveTrackToDB(file, isVideo).then((id) => {
+            if (id != null) track.id = id;
+          });
         });
-      }
 
-      if (!hadTracks) {
-        loadTrack(0, false);
-      } else {
-        renderPlaylist();
-        nowPlaying.textContent = tracks[currentIndex] ? tracks[currentIndex].name : 'No file selected';
+        // Reset input after a short delay so re-selecting the same file works
+        setTimeout(() => { fileInput.value = ''; }, 250);
+
+        if (!hadTracks) {
+          loadTrack(0, false);
+        } else {
+          renderPlaylist();
+          nowPlaying.textContent = tracks[currentIndex] ? tracks[currentIndex].name : 'No file selected';
+        }
+      } catch (err) {
+        nowPlaying.textContent = 'Error loading file: ' + (err.message || err);
       }
     });
 
