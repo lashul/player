@@ -492,6 +492,10 @@
     let lastPositionUpdate = 0;
     let isScrubbing = false;
     let lastScrubSeek = 0;
+    let endSwitchTimer = null;
+    let autoPlayPending = false;
+    let resumeRetryTimer = null;
+    let resumeRetryCount = 0;
 
     /* ------------------------------------------------------------------ *
      * Status line
@@ -654,6 +658,113 @@
     }
 
     /* ------------------------------------------------------------------ *
+     * Auto-advance
+     *
+     * `timeupdate` is throttled while the page is hidden (screen locked),
+     * so the 0.25s pre-end window can be missed entirely and the browser
+     * only reports `ended` once playback has already stopped. Timers keep
+     * running while audio is playing (audible pages are exempt from
+     * background throttling), so arm a wall-clock timer for the end of the
+     * track and re-arm it whenever playback state or position changes.
+     * Starting the next track while this one is still audible keeps the
+     * page "audible" and avoids the browser suspending it between tracks.
+     * ------------------------------------------------------------------ */
+
+    function clearEndSwitchTimer() {
+      clearTimeout(endSwitchTimer);
+      endSwitchTimer = null;
+    }
+
+    function scheduleEndSwitch() {
+      clearEndSwitchTimer();
+      const player = getActivePlayer();
+      if (!player || !autoPlayToggle.checked) return;
+      if (player.paused || player.ended) return;
+      if (!isFinite(player.duration) || player.duration <= 0) return;
+
+      const rate = player.playbackRate || 1;
+      const remainingMs = ((player.duration - player.currentTime) / rate) * 1000;
+      const delay = Math.max(0, remainingMs - END_THRESHOLD_S * 1000);
+      const scheduledIndex = currentIndex;
+
+      endSwitchTimer = setTimeout(() => {
+        endSwitchTimer = null;
+        if (currentIndex !== scheduledIndex) return;
+        const p = getActivePlayer();
+        if (!p || p !== player || isSwitching || !autoPlayToggle.checked) return;
+        if (p.paused && !p.ended) return;
+        if (!isFinite(p.duration)) return;
+
+        const currentRate = p.playbackRate || 1;
+        const remaining = (p.duration - p.currentTime) / currentRate;
+        if (!p.ended && remaining > END_THRESHOLD_S + 0.15) {
+          // Fired early, or playback stalled; check again.
+          scheduleEndSwitch();
+          return;
+        }
+        if (beginSwitch()) playNext();
+      }, delay);
+    }
+
+    function cancelAutoResume() {
+      clearTimeout(resumeRetryTimer);
+      resumeRetryTimer = null;
+      resumeRetryCount = 0;
+    }
+
+    function scheduleAutoResume() {
+      if (!autoPlayPending) return;
+      clearTimeout(resumeRetryTimer);
+      if (resumeRetryCount >= 8) return;
+      resumeRetryCount++;
+      const delay = Math.min(1000 * resumeRetryCount, 5000);
+      resumeRetryTimer = setTimeout(() => {
+        resumeRetryTimer = null;
+        tryResumeAutoPlay();
+      }, delay);
+    }
+
+    function tryResumeAutoPlay() {
+      if (!autoPlayPending) return;
+      const player = getActivePlayer();
+      if (!player || !player.paused || player.ended || player.error) return;
+      startKeepAlive();
+      player.play().then(() => {
+        autoPlayPending = false;
+        cancelAutoResume();
+      }).catch((err) => {
+        if (err && (err.name === 'NotSupportedError' || err.name === 'AbortError')) return;
+        scheduleAutoResume();
+      });
+    }
+
+    function startPlayback(player) {
+      if (!player) return;
+      autoPlayPending = true;
+      startKeepAlive();
+      player.play().then(() => {
+        autoPlayPending = false;
+        cancelAutoResume();
+      }).catch((err) => {
+        endSwitch();
+        // A format/decode failure is reported by the 'error' listener;
+        // don't overwrite it with an "autoplay blocked" message.
+        if (player.error || (err && err.name === 'NotSupportedError')) {
+          autoPlayPending = false;
+          return;
+        }
+        if (err && err.name === 'AbortError') return; // superseded by a newer load
+        console.warn('Playback was blocked:', err);
+        setStatus('Playback was blocked — press Play to start.', true);
+        // While the screen is locked some browsers defer or refuse a
+        // programmatic play(); keep retrying and also retry on unlock.
+        scheduleAutoResume();
+      });
+      // play() clears `paused` synchronously, so the end timer can be armed now.
+      scheduleEndSwitch();
+    }
+
+    /* ------------------------------------------------------------------ *
      * IndexedDB
      * ------------------------------------------------------------------ */
 
@@ -795,8 +906,7 @@
       set('play', () => {
         const player = getActivePlayer();
         if (!player) return;
-        startKeepAlive();
-        player.play().catch(() => {});
+        startPlayback(player);
       });
       set('pause', () => {
         const player = getActivePlayer();
@@ -919,6 +1029,9 @@
 
     function loadTrack(index, autoPlay = false) {
       if (index < 0 || index >= tracks.length) return;
+      clearEndSwitchTimer();
+      cancelAutoResume();
+      autoPlayPending = false;
       currentIndex = index;
       try {
         localStorage.setItem(LAST_INDEX_KEY, String(currentIndex));
@@ -944,15 +1057,7 @@
       updateMediaSession(track);
 
       if (autoPlay) {
-        startKeepAlive();
-        player.play().catch((err) => {
-          endSwitch();
-          // A format/decode failure is reported by the 'error' listener;
-          // don't overwrite it with an "autoplay blocked" message.
-          if (player.error || (err && err.name === 'NotSupportedError')) return;
-          console.warn('Autoplay blocked:', err);
-          setStatus('Playback was blocked — press Play to start.', true);
-        });
+        startPlayback(player);
       } else {
         endSwitch();
       }
@@ -1002,6 +1107,9 @@
       // the store was cleared and leave an orphan behind.
       const pending = tracks.map((t) => Promise.resolve(t.savePromise).catch(() => {}));
 
+      clearEndSwitchTimer();
+      cancelAutoResume();
+      autoPlayPending = false;
       endSwitch();
       stopKeepAlive();
       stopAllPlayers();
@@ -1109,8 +1217,7 @@
         return;
       }
       if (player.paused) {
-        startKeepAlive();
-        player.play().catch(() => {});
+        startPlayback(player);
       } else {
         player.pause();
       }
@@ -1147,6 +1254,14 @@
       if (isScrubbing) commitScrub();
     });
 
+    autoPlayToggle.addEventListener('change', () => {
+      if (autoPlayToggle.checked) {
+        scheduleEndSwitch();
+      } else {
+        clearEndSwitchTimer();
+      }
+    });
+
     clearBtn.addEventListener('click', () => {
       if (tracks.length === 0) return;
       const label = tracks.length === 1 ? '1 track' : `${tracks.length} tracks`;
@@ -1160,11 +1275,20 @@
         startKeepAlive();
         updatePlayPauseLabel();
         updatePositionState(true);
+        if (player === getActivePlayer()) {
+          if (autoPlayPending && statusEl && statusEl.textContent.indexOf('Playback was blocked') === 0) {
+            setStatus('');
+          }
+          autoPlayPending = false;
+          cancelAutoResume();
+          scheduleEndSwitch();
+        }
       });
 
       player.addEventListener('pause', () => {
         updatePlayPauseLabel();
         updatePositionState(true);
+        if (player === getActivePlayer()) clearEndSwitchTimer();
         // Don't suspend keep-alive if we are mid-switch between tracks
         if (!isSwitching) {
           stopKeepAlive();
@@ -1172,14 +1296,23 @@
       });
 
       player.addEventListener('loadedmetadata', () => {
-        if (player === getActivePlayer()) syncSeekUI();
+        if (player === getActivePlayer()) {
+          syncSeekUI();
+          scheduleEndSwitch();
+        }
         updatePositionState(true);
       });
       player.addEventListener('durationchange', () => {
-        if (player === getActivePlayer()) syncSeekUI();
+        if (player === getActivePlayer()) {
+          syncSeekUI();
+          scheduleEndSwitch();
+        }
       });
       player.addEventListener('seeked', () => {
-        if (player === getActivePlayer()) syncSeekUI();
+        if (player === getActivePlayer()) {
+          syncSeekUI();
+          scheduleEndSwitch();
+        }
         updatePositionState(true);
       });
 
@@ -1197,6 +1330,7 @@
       });
 
       player.addEventListener('ended', () => {
+        if (player === getActivePlayer()) clearEndSwitchTimer();
         updatePlayPauseLabel();
         if (!autoPlayToggle.checked || isSwitching) return;
         if (beginSwitch()) playNext();
@@ -1214,6 +1348,17 @@
         endSwitch();
         setStatus(`Can't play "${track.name}" — ${message}`, true);
       });
+    });
+
+    // If a programmatic play() was refused while the screen was locked,
+    // try again as soon as the page is visible/usable again.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      if (!autoPlayPending) return;
+      clearTimeout(resumeRetryTimer);
+      resumeRetryTimer = null;
+      resumeRetryCount = 0;
+      tryResumeAutoPlay();
     });
 
     /* ------------------------------------------------------------------ *
