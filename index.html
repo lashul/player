@@ -523,20 +523,26 @@
       } catch (_) {}
 
       const track = tracks[index];
+      const player = track.isVideo ? videoPlayer : audioPlayer;
+      const otherPlayer = track.isVideo ? audioPlayer : videoPlayer;
 
-      stopAllPlayers();
+      // Only stop/hide the OTHER player if switching between audio and video
+      if (!otherPlayer.paused) otherPlayer.pause();
+      otherPlayer.style.display = 'none';
+
       placeholder.style.display = 'none';
       nowPlaying.textContent = track.name;
-
-      const player = track.isVideo ? videoPlayer : audioPlayer;
-      player.src = track.url;
       player.style.display = 'block';
-      player.load();
 
+      // Assign src directly without removeAttribute('src') or load()
+      // so Android keeps the active Media Session alive when locked
+      player.src = track.url;
       updateMediaSession(track);
 
       if (autoPlay) {
-        player.play().catch(() => {});
+        player.play().catch((err) => {
+          console.warn('Autoplay blocked:', err);
+        });
       }
 
       renderPlaylist();
