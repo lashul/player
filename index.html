@@ -413,6 +413,7 @@
       <div class="placeholder" id="placeholder">Tap "Open Files" to load audio or video from your phone.</div>
       <video id="videoPlayer" controls playsinline></video>
       <audio id="audioPlayer" controls></audio>
+      <audio id="audioPlayerAlt" controls></audio>
     </div>
 
     <div class="now-playing" id="nowPlaying" aria-live="polite">No file selected</div>
@@ -451,6 +452,9 @@
     const openFilesBtn = document.getElementById('openFilesBtn');
     const videoPlayer = document.getElementById('videoPlayer');
     const audioPlayer = document.getElementById('audioPlayer');
+    const audioPlayerAlt = document.getElementById('audioPlayerAlt');
+    const audioPlayers = [audioPlayer, audioPlayerAlt];
+    const allPlayers = [audioPlayer, audioPlayerAlt, videoPlayer];
     const placeholder = document.getElementById('placeholder');
     const nowPlaying = document.getElementById('nowPlaying');
     const statusEl = document.getElementById('status');
@@ -486,6 +490,7 @@
     // Keeps Android's audio session active during track switches
     let audioCtx = null;
     let keepAliveOsc = null;
+    let activePlayer = null;
     let isSwitching = false;
     let switchTimer = null;
     let statusTimer = null;
@@ -496,6 +501,9 @@
     let autoPlayPending = false;
     let resumeRetryTimer = null;
     let resumeRetryCount = 0;
+    let autoResumeEligible = false;
+    let autoResumeStabilityTimer = null;
+    let pauseRecoveryCount = 0;
 
     /* ------------------------------------------------------------------ *
      * Status line
@@ -636,6 +644,27 @@
      * fails to start (which would otherwise hold the session open forever).
      * ------------------------------------------------------------------ */
 
+    function anyPlayerPlaying() {
+      return allPlayers.some((p) => !p.paused);
+    }
+
+    function stopPlayer(player) {
+      if (!player) return;
+      try { player.pause(); } catch (_) {}
+      if (player.getAttribute('src')) {
+        player.removeAttribute('src');
+        // Without load() the element keeps its decoder and buffered data.
+        try { player.load(); } catch (_) {}
+      }
+      player.style.display = 'none';
+    }
+
+    function stopOtherPlayers(active) {
+      allPlayers.forEach((player) => {
+        if (player !== active) stopPlayer(player);
+      });
+    }
+
     function beginSwitch() {
       if (isSwitching) return false;
       isSwitching = true;
@@ -643,7 +672,7 @@
       switchTimer = setTimeout(() => {
         isSwitching = false;
         switchTimer = null;
-        if (videoPlayer.paused && audioPlayer.paused) stopKeepAlive();
+        if (!anyPlayerPlaying()) stopKeepAlive();
       }, SWITCH_GUARD_MS);
       return true;
     }
@@ -654,7 +683,7 @@
       switchTimer = null;
       // If nothing ended up playing, there is no reason to hold the
       // audio session open any longer.
-      if (videoPlayer.paused && audioPlayer.paused) stopKeepAlive();
+      if (!anyPlayerPlaying()) stopKeepAlive();
     }
 
     /* ------------------------------------------------------------------ *
@@ -702,8 +731,19 @@
           scheduleEndSwitch();
           return;
         }
-        if (beginSwitch()) playNext();
+        autoAdvanceNext();
       }, delay);
+    }
+
+    function autoAdvanceNext() {
+      if (!autoPlayToggle.checked || !beginSwitch()) {
+        // Another advance is already in flight (e.g. timer and ended both
+        // firing); make sure the switch isn't left half-done.
+        return;
+      }
+      autoResumeEligible = true;
+      pauseRecoveryCount = 0;
+      playNext();
     }
 
     function cancelAutoResume() {
@@ -717,7 +757,7 @@
       clearTimeout(resumeRetryTimer);
       if (resumeRetryCount >= 8) return;
       resumeRetryCount++;
-      const delay = Math.min(1000 * resumeRetryCount, 5000);
+      const delay = Math.min(300 * Math.pow(2, resumeRetryCount - 1), 5000);
       resumeRetryTimer = setTimeout(() => {
         resumeRetryTimer = null;
         tryResumeAutoPlay();
@@ -726,16 +766,66 @@
 
     function tryResumeAutoPlay() {
       if (!autoPlayPending) return;
+      if (!autoPlayToggle.checked) {
+        autoPlayPending = false;
+        return;
+      }
       const player = getActivePlayer();
       if (!player || !player.paused || player.ended || player.error) return;
       startKeepAlive();
       player.play().then(() => {
+        if (player !== getActivePlayer()) return;
         autoPlayPending = false;
         cancelAutoResume();
       }).catch((err) => {
-        if (err && (err.name === 'NotSupportedError' || err.name === 'AbortError')) return;
+        if (player !== getActivePlayer()) return;
+        if (player.error || (err && err.name === 'NotSupportedError')) {
+          autoPlayPending = false;
+          return;
+        }
         scheduleAutoResume();
       });
+    }
+
+    function retryPlayIfNeeded(player) {
+      if (!autoPlayPending) return;
+      if (player !== getActivePlayer()) return;
+      if (!player.paused || player.ended || player.error) return;
+      tryResumeAutoPlay();
+    }
+
+    function clearAutoResumeStability() {
+      clearTimeout(autoResumeStabilityTimer);
+      autoResumeStabilityTimer = null;
+    }
+
+    function armAutoResumeStability() {
+      clearAutoResumeStability();
+      if (!autoResumeEligible) return;
+      autoResumeStabilityTimer = setTimeout(() => {
+        autoResumeStabilityTimer = null;
+        const p = getActivePlayer();
+        if (p && !p.paused) {
+          autoResumeEligible = false;
+          pauseRecoveryCount = 0;
+        }
+      }, 2500);
+    }
+
+    // Some Android browsers pause freshly started background playback when
+    // the audio session is being handed over. If that happens right after
+    // an automatic track change, try to resume unless the user asked for
+    // the pause.
+    function maybeResumeAfterUnexpectedPause(player) {
+      if (!autoResumeEligible || !autoPlayToggle.checked) return;
+      if (player.ended || player.error) return;
+      if (pauseRecoveryCount >= 6) {
+        autoResumeEligible = false;
+        return;
+      }
+      pauseRecoveryCount++;
+      autoPlayPending = true;
+      scheduleAutoResume();
     }
 
     function startPlayback(player) {
@@ -743,9 +833,11 @@
       autoPlayPending = true;
       startKeepAlive();
       player.play().then(() => {
+        if (player !== getActivePlayer()) return;
         autoPlayPending = false;
         cancelAutoResume();
       }).catch((err) => {
+        if (player !== getActivePlayer()) return; // superseded by a newer load
         endSwitch();
         // A format/decode failure is reported by the 'error' listener;
         // don't overwrite it with an "autoplay blocked" message.
@@ -753,7 +845,13 @@
           autoPlayPending = false;
           return;
         }
-        if (err && err.name === 'AbortError') return; // superseded by a newer load
+        if (err && err.name === 'AbortError') {
+          // Sometimes the initial play() races with the new source's load
+          // and is aborted even though the track is still wanted. Keep
+          // retrying rather than leaving the player silently stopped.
+          scheduleAutoResume();
+          return;
+        }
         console.warn('Playback was blocked:', err);
         setStatus('Playback was blocked — press Play to start.', true);
         // While the screen is locked some browsers defer or refuse a
@@ -866,17 +964,11 @@
 
     function getActivePlayer() {
       if (currentIndex < 0 || !tracks[currentIndex]) return null;
-      return tracks[currentIndex].isVideo ? videoPlayer : audioPlayer;
+      return tracks[currentIndex].player || null;
     }
 
     function stopAllPlayers() {
-      [videoPlayer, audioPlayer].forEach((player) => {
-        try { player.pause(); } catch (_) {}
-        player.removeAttribute('src');
-        // Without load() the element keeps its decoder and buffered data.
-        try { player.load(); } catch (_) {}
-        player.style.display = 'none';
-      });
+      allPlayers.forEach(stopPlayer);
     }
 
     function updatePlayPauseLabel() {
@@ -906,11 +998,18 @@
       set('play', () => {
         const player = getActivePlayer();
         if (!player) return;
+        autoResumeEligible = false;
+        clearAutoResumeStability();
         startPlayback(player);
       });
       set('pause', () => {
         const player = getActivePlayer();
-        if (player) player.pause();
+        if (!player) return;
+        autoResumeEligible = false;
+        clearAutoResumeStability();
+        autoPlayPending = false;
+        cancelAutoResume();
+        player.pause();
       });
       set('stop', () => clearAll());
       set('previoustrack', () => playPrev());
@@ -1027,10 +1126,48 @@
       });
     }
 
+    // Pick the element to load a track into. Audio tracks alternate between
+    // the two audio elements so a background track change never has to swap
+    // the src of the element that is currently playing.
+    function choosePlayerForTrack(track) {
+      if (track.isVideo) return videoPlayer;
+      if (activePlayer === audioPlayer) return audioPlayerAlt;
+      if (activePlayer === audioPlayerAlt) return audioPlayer;
+      const preloaded = audioPlayers.find((p) => p.getAttribute('src') === track.url);
+      return preloaded || audioPlayer;
+    }
+
+    // Prepare the next track on the idle audio element while the current one
+    // plays, so the handoff needs no loading when the screen is locked.
+    function preloadNextTrack() {
+      const active = getActivePlayer();
+      const idle = audioPlayers.filter((p) => p !== active);
+      if (!autoPlayToggle.checked || tracks.length === 0) {
+        idle.forEach((p) => { if (p.getAttribute('src')) stopPlayer(p); });
+        return;
+      }
+      const nextIndex = tracks.length === 1 ? currentIndex : (currentIndex + 1) % tracks.length;
+      const next = tracks[nextIndex];
+      if (!next || next.isVideo) {
+        idle.forEach((p) => { if (p.getAttribute('src')) stopPlayer(p); });
+        return;
+      }
+      const target = idle[0];
+      if (!target) return;
+      if (target.getAttribute('src') !== next.url) {
+        target.preload = 'auto';
+        try {
+          target.src = next.url;
+          target.load();
+        } catch (_) {}
+      }
+    }
+
     function loadTrack(index, autoPlay = false) {
       if (index < 0 || index >= tracks.length) return;
       clearEndSwitchTimer();
       cancelAutoResume();
+      clearAutoResumeStability();
       autoPlayPending = false;
       currentIndex = index;
       try {
@@ -1038,30 +1175,37 @@
       } catch (_) {}
 
       const track = tracks[index];
-      const player = track.isVideo ? videoPlayer : audioPlayer;
-      const otherPlayer = track.isVideo ? audioPlayer : videoPlayer;
-
-      // Release the inactive element so its decoder and buffer are freed.
-      try { otherPlayer.pause(); } catch (_) {}
-      if (otherPlayer.getAttribute('src')) {
-        otherPlayer.removeAttribute('src');
-        try { otherPlayer.load(); } catch (_) {}
-      }
-      otherPlayer.style.display = 'none';
+      const player = choosePlayerForTrack(track);
+      activePlayer = player;
+      track.player = player;
+      const wasPreloaded = player.getAttribute('src') === track.url;
 
       placeholder.style.display = 'none';
       nowPlaying.textContent = track.name;
       player.style.display = 'block';
       resetSeekUI();
-      player.src = track.url;
+      if (wasPreloaded) {
+        try { player.currentTime = 0; } catch (_) {}
+        syncSeekUI();
+      } else {
+        player.src = track.url;
+      }
       updateMediaSession(track);
 
       if (autoPlay) {
+        autoResumeEligible = true;
+        pauseRecoveryCount = 0;
+        // Start the new element first, then release the old one, so there
+        // is no silent gap where Android could drop the audio session.
         startPlayback(player);
+        stopOtherPlayers(player);
       } else {
+        autoResumeEligible = false;
+        stopOtherPlayers(player);
         endSwitch();
       }
 
+      preloadNextTrack();
       renderPlaylist();
       updatePlayPauseLabel();
     }
@@ -1070,6 +1214,9 @@
       const removed = tracks[index];
       if (!removed) return;
 
+      audioPlayers.forEach((p) => {
+        if (p !== getActivePlayer() && p.getAttribute('src') === removed.url) stopPlayer(p);
+      });
       URL.revokeObjectURL(removed.url);
 
       // If the IndexedDB write is still in flight, wait for it before
@@ -1096,8 +1243,10 @@
         try {
           localStorage.setItem(LAST_INDEX_KEY, String(currentIndex));
         } catch (_) {}
+        preloadNextTrack();
         renderPlaylist();
       } else {
+        preloadNextTrack();
         renderPlaylist();
       }
     }
@@ -1109,7 +1258,10 @@
 
       clearEndSwitchTimer();
       cancelAutoResume();
+      clearAutoResumeStability();
       autoPlayPending = false;
+      autoResumeEligible = false;
+      activePlayer = null;
       endSwitch();
       stopKeepAlive();
       stopAllPlayers();
@@ -1200,6 +1352,7 @@
         if (!hadTracks) {
           loadTrack(0, false);
         } else {
+          preloadNextTrack();
           renderPlaylist();
           if (currentIndex >= 0 && tracks[currentIndex]) {
             nowPlaying.textContent = tracks[currentIndex].name;
@@ -1217,8 +1370,14 @@
         return;
       }
       if (player.paused) {
+        autoResumeEligible = false;
+        clearAutoResumeStability();
         startPlayback(player);
       } else {
+        autoResumeEligible = false;
+        clearAutoResumeStability();
+        autoPlayPending = false;
+        cancelAutoResume();
         player.pause();
       }
     });
@@ -1259,7 +1418,12 @@
         scheduleEndSwitch();
       } else {
         clearEndSwitchTimer();
+        clearAutoResumeStability();
+        autoResumeEligible = false;
+        autoPlayPending = false;
+        cancelAutoResume();
       }
+      preloadNextTrack();
     });
 
     clearBtn.addEventListener('click', () => {
@@ -1269,30 +1433,35 @@
       clearAll();
     });
 
-    [videoPlayer, audioPlayer].forEach((player) => {
+    allPlayers.forEach((player) => {
       player.addEventListener('play', () => {
+        if (player !== getActivePlayer()) return;
         endSwitch();
         startKeepAlive();
         updatePlayPauseLabel();
         updatePositionState(true);
-        if (player === getActivePlayer()) {
-          if (autoPlayPending && statusEl && statusEl.textContent.indexOf('Playback was blocked') === 0) {
-            setStatus('');
-          }
-          autoPlayPending = false;
-          cancelAutoResume();
-          scheduleEndSwitch();
+        if (autoPlayPending && statusEl && statusEl.textContent.indexOf('Playback was blocked') === 0) {
+          setStatus('');
         }
+        autoPlayPending = false;
+        cancelAutoResume();
+        armAutoResumeStability();
+        scheduleEndSwitch();
       });
 
       player.addEventListener('pause', () => {
         updatePlayPauseLabel();
         updatePositionState(true);
-        if (player === getActivePlayer()) clearEndSwitchTimer();
-        // Don't suspend keep-alive if we are mid-switch between tracks
-        if (!isSwitching) {
-          stopKeepAlive();
+        if (player !== getActivePlayer()) return;
+        clearEndSwitchTimer();
+        if (autoResumeEligible && autoPlayToggle.checked && !player.ended) {
+          maybeResumeAfterUnexpectedPause(player);
         }
+        if (!isSwitching && !autoPlayPending && !anyPlayerPlaying()) stopKeepAlive();
+      });
+
+      player.addEventListener('canplay', () => {
+        if (player === getActivePlayer()) retryPlayIfNeeded(player);
       });
 
       player.addEventListener('loadedmetadata', () => {
@@ -1320,20 +1489,22 @@
         if (player === getActivePlayer()) syncSeekUI();
         updatePositionState();
 
+        if (player !== getActivePlayer()) return;
         if (!autoPlayToggle.checked || isSwitching || player.paused) return;
         if (!isFinite(player.duration) || player.duration <= 1) return;
         // Only switch early while the track is actually playing, so pausing
         // near the end doesn't skip the rest of the file.
         if (player.duration - player.currentTime > END_THRESHOLD_S) return;
 
-        if (beginSwitch()) playNext();
+        autoAdvanceNext();
       });
 
       player.addEventListener('ended', () => {
-        if (player === getActivePlayer()) clearEndSwitchTimer();
+        if (player !== getActivePlayer()) return;
+        clearEndSwitchTimer();
         updatePlayPauseLabel();
         if (!autoPlayToggle.checked || isSwitching) return;
-        if (beginSwitch()) playNext();
+        autoAdvanceNext();
       });
 
       player.addEventListener('error', () => {
@@ -1341,7 +1512,7 @@
         if (!src) return;
         // Ignore errors from a source we have already navigated away from.
         const track = tracks[currentIndex];
-        if (!track || player !== (track.isVideo ? videoPlayer : audioPlayer)) return;
+        if (!track || player !== getActivePlayer()) return;
         if (src !== track.url) return;
         const message = describeMediaError(player);
         if (!message) return;
